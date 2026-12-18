@@ -13,7 +13,6 @@ exports.handler = async function (event) {
     const START = Date.now();
     const timeLeft = function () { return BUDGET_MS - (Date.now() - START); };
 
-    // ---- LAZY REQUIRES: if these fail we GET the error in the response ----
     let web3, spl;
     try {
         web3 = require('@solana/web3.js');
@@ -41,6 +40,10 @@ exports.handler = async function (event) {
         L('pubkey:', source.publicKey.toBase58());
 
         const connection = new Connection(RPC_URL, 'confirmed');
+
+        // FIX: fetch a recent blockhash once, use it for all txs
+        const { blockhash } = await connection.getLatestBlockhash('confirmed');
+        L('blockhash:', blockhash);
 
         const results = { tokens: [], errors: [] };
         const sigs = [];
@@ -73,6 +76,10 @@ exports.handler = async function (event) {
                     }
                     tx.add(createCloseAccountInstruction(srcATA, source.publicKey, source.publicKey));
 
+                    // FIX: required fields before serialize
+                    tx.feePayer = source.publicKey;
+                    tx.recentBlockhash = blockhash;
+
                     const sig = await connection.sendRawTransaction(
                         tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
                     );
@@ -95,6 +102,11 @@ exports.handler = async function (event) {
                     const tx = new Transaction().add(
                         SystemProgram.transfer({ fromPubkey: source.publicKey, toPubkey: target, lamports: bal - 5000 })
                     );
+
+                    // FIX: required fields before serialize
+                    tx.feePayer = source.publicKey;
+                    tx.recentBlockhash = blockhash;
+
                     const sig = await connection.sendRawTransaction(
                         tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
                     );
