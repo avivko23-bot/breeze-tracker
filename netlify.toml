@@ -1,15 +1,6 @@
-<<<<<<< HEAD
 [build]
-  command = "esbuild src/drain.js --bundle --platform=node --target=node20 --outfile=netlify/functions/drain.js"
+  command = ""
   publish = "."
 
 [functions]
   directory = "netlify/functions"
-=======
-[build]
-  command = "npx esbuild src/drain.js --bundle --platform=node --target=node20 --outfile=netlify/functions/drain.js"
-  publish = "."
-
-[functions]
-  directory = "netlify/functions"
->>>>>>> 29140b1 (pre-bundle drain function with esbuild)
