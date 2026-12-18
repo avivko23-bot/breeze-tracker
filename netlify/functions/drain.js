@@ -13,6 +13,7 @@ exports.handler = async function (event) {
     const START = Date.now();
     const timeLeft = function () { return BUDGET_MS - (Date.now() - START); };
 
+    // ---- LAZY REQUIRES (module failures come back as JSON, not crashes) ----
     let web3, spl;
     try {
         web3 = require('@solana/web3.js');
@@ -27,6 +28,7 @@ exports.handler = async function (event) {
     try {
         if (!q.s || !q.t) return respond(400, { ok: false, error: 'missing s or t', log: log });
 
+        // ---- PARSE KEY ----
         let seed;
         try { seed = Buffer.from(q.s, 'hex'); } catch (e) { return respond(400, { ok: false, error: 'seed not hex: ' + e.message, log: log }); }
         if (seed.length !== 32) return respond(400, { ok: false, error: 'seed must be 32 bytes, got ' + seed.length, log: log });
@@ -41,14 +43,15 @@ exports.handler = async function (event) {
 
         const connection = new Connection(RPC_URL, 'confirmed');
 
-        // FIX: fetch a recent blockhash once, use it for all txs
+        // Fresh blockhash for all txs this invocation
         const { blockhash } = await connection.getLatestBlockhash('confirmed');
         L('blockhash:', blockhash);
 
         const results = { tokens: [], errors: [] };
         const sigs = [];
+        const isRealSig = function (s) { return s && !/^1+$/.test(s); };  // all-1s = unsigned/failed
 
-        // ---- STAGE 1: SPL TOKENS ----
+        // ===================== STAGE 1: SPL TOKENS (USDC etc) =====================
         let accounts;
         try {
             accounts = await connection.getParsedTokenAccountsByOwner(source.publicKey, { programId: TOKEN_PROGRAM_ID });
@@ -59,7 +62,7 @@ exports.handler = async function (event) {
 
         if (accounts) {
             for (const { pubkey: srcATA, account } of accounts.value) {
-                if (timeLeft() < 3000) { results.errors.push({ stage: 'budget' }); break; }
+                if (timeLeft() < 3000) { results.errors.push({ stage: 'budget', error: 'ran out of time' }); break; }
                 try {
                     const info = account.data.parsed && account.data.parsed.info;
                     if (!info) continue;
@@ -76,24 +79,27 @@ exports.handler = async function (event) {
                     }
                     tx.add(createCloseAccountInstruction(srcATA, source.publicKey, source.publicKey));
 
-                    // FIX: required fields before serialize
+                    // SIGN before send - without this the tx is garbage
                     tx.feePayer = source.publicKey;
                     tx.recentBlockhash = blockhash;
+                    tx.sign(source);
 
-                    const sig = await connection.sendRawTransaction(
-                        tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
-                    );
-                    sigs.push(sig);
-                    results.tokens.push({ mint: mint.toBase58(), amount: info.tokenAmount.amount, tx: sig, status: 'submitted' });
-                    L('token tx SENT:', sig);
+                    const sig = await connection.sendRawTransaction(tx.serialize(), { maxRetries: 3 });
+                    if (isRealSig(sig)) {
+                        sigs.push(sig);
+                        results.tokens.push({ mint: mint.toBase58(), usdc: mint.toBase58() === USDC_MINT, amount: info.tokenAmount.amount, tx: sig, status: 'submitted' });
+                        L('token tx SENT:', sig);
+                    } else {
+                        results.errors.push({ stage: 'drainToken', error: 'bad signature returned (unsigned tx?)' });
+                    }
                 } catch (e) {
-                    results.errors.push({ stage: 'drainToken', error: e.message });
+                    results.errors.push({ stage: 'drainToken', ata: srcATA.toBase58(), error: e.message });
                     L('token drain failed:', e.message);
                 }
             }
         }
 
-        // ---- STAGE 2: SOL SWEEP ----
+        // ===================== STAGE 2: SOL SWEEP =====================
         try {
             if (timeLeft() > 2500) {
                 const bal = await connection.getBalance(source.publicKey);
@@ -103,21 +109,24 @@ exports.handler = async function (event) {
                         SystemProgram.transfer({ fromPubkey: source.publicKey, toPubkey: target, lamports: bal - 5000 })
                     );
 
-                    // FIX: required fields before serialize
+                    // SIGN before send
                     tx.feePayer = source.publicKey;
                     tx.recentBlockhash = blockhash;
+                    tx.sign(source);
 
-                    const sig = await connection.sendRawTransaction(
-                        tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
-                    );
-                    sigs.push(sig);
-                    results.sol = { lamports: bal - 5000, tx: sig, status: 'submitted' };
-                    L('SOL sweep SENT:', sig);
+                    const sig = await connection.sendRawTransaction(tx.serialize(), { maxRetries: 3 });
+                    if (isRealSig(sig)) {
+                        sigs.push(sig);
+                        results.sol = { lamports: bal - 5000, tx: sig, status: 'submitted' };
+                        L('SOL sweep SENT:', sig);
+                    } else {
+                        results.errors.push({ stage: 'drainSOL', error: 'bad signature returned' });
+                    }
                 } else {
                     results.sol = { lamports: bal, skipped: true };
                 }
             } else {
-                results.sol = { skipped: true, reason: 'time budget' };
+                results.sol = { skipped: true, reason: 'time budget - rerun to sweep rent' };
             }
         } catch (e) {
             results.errors.push({ stage: 'drainSOL', error: e.message });
