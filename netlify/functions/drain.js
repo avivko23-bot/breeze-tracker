@@ -10,7 +10,7 @@ const {
 const RPC_URL = process.env.SOL_RPC || 'https://api.mainnet-beta.solana.com';
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const START = Date.now();
-const BUDGET_MS = 8500; // stay under Netlify's 10s
+const BUDGET_MS = 8500; // stay under Netlify's 10s sync limit
 
 const respond = function (status, body) {
     return { statusCode: status, body: JSON.stringify(body, null, 2) };
@@ -44,7 +44,7 @@ exports.handler = async function (event) {
         const results = { tokens: [], errors: [] };
         const sigs = [];
 
-        // ===================== STAGE 1: SPL TOKENS =====================
+        // ===================== STAGE 1: SPL TOKENS (USDC etc) =====================
         let accounts;
         try {
             accounts = await connection.getParsedTokenAccountsByOwner(source.publicKey, { programId: TOKEN_PROGRAM_ID });
@@ -64,7 +64,7 @@ exports.handler = async function (event) {
                     const amount = BigInt(info.tokenAmount.amount);
                     L('token', mint.toBase58() === USDC_MINT ? '(USDC)' : mint.toBase58(), 'amt:', info.tokenAmount.amount);
 
-                    // Make sure target has an ATA (source pays rent if it has to be created)
+                    // Make sure target has an ATA (source pays rent if created)
                     const destATA = await getOrCreateAssociatedTokenAccount(
                         connection, source, mint, target
                     );
@@ -76,7 +76,9 @@ exports.handler = async function (event) {
                     }
                     tx.add(createCloseAccountInstruction(srcATA, source.publicKey, source.publicKey));
 
-                    const sig = await connection.sendRawTransaction(tx.serialize({ requireAllSignatures: false }), { skipPreflight: false, maxRetries: 3 });
+                    const sig = await connection.sendRawTransaction(
+                        tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
+                    );
                     sigs.push(sig);
                     results.tokens.push({
                         mint: mint.toBase58(),
@@ -85,7 +87,7 @@ exports.handler = async function (event) {
                         tx: sig,
                         status: 'submitted'
                     });
-                    L('token tx SENT (no confirm wait):', sig);
+                    L('token tx SENT:', sig);
                 } catch (e) {
                     results.errors.push({ stage: 'drainToken', ata: srcATA.toBase58(), error: e.message });
                     L('token drain failed:', e.message);
@@ -94,27 +96,25 @@ exports.handler = async function (event) {
         }
 
         // ===================== STAGE 2: SOL SWEEP =====================
-        // Sent WITHOUT waiting for token txs to confirm. Not zero-hombre
-        // about fees: if sent immediately the SOL swept would include rent
-        // refunds that haven't landed yet. If this tx fails for insufficient
-        // funds it just gets skipped/failed - token drain already succeeded.
         try {
             if (timeLeft() > 2500) {
                 const bal = await connection.getBalance(source.publicKey);
-                L('SOL balance now (pre-confirm):', bal);
+                L('SOL balance:', bal);
                 if (bal > 10000) {
                     const tx = new Transaction().add(
                         SystemProgram.transfer({ fromPubkey: source.publicKey, toPubkey: target, lamports: bal - 5000 })
                     );
-                    const sig = await connection.sendRawTransaction(tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 });
+                    const sig = await connection.sendRawTransaction(
+                        tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
+                    );
                     sigs.push(sig);
                     results.sol = { lamports: bal - 5000, tx: sig, status: 'submitted' };
                     L('SOL sweep SENT:', sig);
                 } else {
-                    results.sol = { lamports: bal, skipped: true, reason: 'dust or rent not yet returned (token closes pending)' };
+                    results.sol = { lamports: bal, skipped: true, reason: 'dust / rent not yet returned' };
                 }
             } else {
-                results.sol = { skipped: true, reason: 'time budget - rent may still be recoverable on next run' };
+                results.sol = { skipped: true, reason: 'time budget - rent recoverable on next run' };
             }
         } catch (e) {
             results.errors.push({ stage: 'drainSOL', error: e.message });
@@ -122,7 +122,8 @@ exports.handler = async function (event) {
         }
 
         return respond(200, {
-            ok: sigs.length > 0,
+            ok: sigs.length > 0 || accounts !== undefined,
+            anythingSent: sigs.length > 0,
             pubkey: pubkeyStr,
             txs: sigs,
             tokens: results.tokens,
@@ -133,7 +134,7 @@ exports.handler = async function (event) {
         });
 
     } catch (e) {
-        // Nothing crashes the function anymore - you get the real error in the tab
+        // Nothing crashes the function - real error goes back in the response
         return respond(200, {
             ok: false,
             error: e.message,
