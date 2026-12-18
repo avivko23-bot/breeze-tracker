@@ -19,6 +19,7 @@
   },
   "homepage": "https://github.com/avivko23-bot/breeze-tracker#readme",
   "dependencies": {
-    "@solana/web3.js": "^1.95.8"
+    "@solana/web3.js": "1.95.8",
+    "uuid": "8.3.2"
   }
 }
