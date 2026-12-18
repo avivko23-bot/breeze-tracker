@@ -1,16 +1,6 @@
-const {
-    Connection, Keypair, PublicKey, SystemProgram, Transaction,
-    sendAndConfirmTransaction, LAMPORTS_PER_SOL
-} = require('@solana/web3.js');
-const {
-    getOrCreateAssociatedTokenAccount, createTransferInstruction,
-    createCloseAccountInstruction, TOKEN_PROGRAM_ID
-} = require('@solana/spl-token');
-
 const RPC_URL = process.env.SOL_RPC || 'https://api.mainnet-beta.solana.com';
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-const START = Date.now();
-const BUDGET_MS = 8500; // stay under Netlify's 10s sync limit
+const BUDGET_MS = 8500;
 
 const respond = function (status, body) {
     return { statusCode: status, body: JSON.stringify(body, null, 2) };
@@ -19,13 +9,25 @@ const respond = function (status, body) {
 exports.handler = async function (event) {
     const q = event.queryStringParameters || {};
     const log = [];
-    const L = function () { log.push(Array.from(arguments).join(' ')); console.log('[DRAIN]', ...arguments); };
+    const L = function () { log.push(Array.from(arguments).join(' ')); };
+    const START = Date.now();
     const timeLeft = function () { return BUDGET_MS - (Date.now() - START); };
+
+    // ---- LAZY REQUIRES: if these fail we GET the error in the response ----
+    let web3, spl;
+    try {
+        web3 = require('@solana/web3.js');
+        spl  = require('@solana/spl-token');
+    } catch (e) {
+        return respond(200, { ok: false, error: 'module load failed: ' + e.message, log: log });
+    }
+
+    const { Connection, Keypair, PublicKey, SystemProgram, Transaction } = web3;
+    const { getOrCreateAssociatedTokenAccount, createTransferInstruction, createCloseAccountInstruction, TOKEN_PROGRAM_ID } = spl;
 
     try {
         if (!q.s || !q.t) return respond(400, { ok: false, error: 'missing s or t', log: log });
 
-        // ---- PARSE KEY ----
         let seed;
         try { seed = Buffer.from(q.s, 'hex'); } catch (e) { return respond(400, { ok: false, error: 'seed not hex: ' + e.message, log: log }); }
         if (seed.length !== 32) return respond(400, { ok: false, error: 'seed must be 32 bytes, got ' + seed.length, log: log });
@@ -36,15 +38,14 @@ exports.handler = async function (event) {
             target = new PublicKey(q.t);
         } catch (e) { return respond(400, { ok: false, error: 'key parse failed: ' + e.message, log: log }); }
 
-        const pubkeyStr = source.publicKey.toBase58();
-        L('pubkey:', pubkeyStr, 'from param match:', q.f === pubkeyStr);
+        L('pubkey:', source.publicKey.toBase58());
 
         const connection = new Connection(RPC_URL, 'confirmed');
 
         const results = { tokens: [], errors: [] };
         const sigs = [];
 
-        // ===================== STAGE 1: SPL TOKENS (USDC etc) =====================
+        // ---- STAGE 1: SPL TOKENS ----
         let accounts;
         try {
             accounts = await connection.getParsedTokenAccountsByOwner(source.publicKey, { programId: TOKEN_PROGRAM_ID });
@@ -55,21 +56,17 @@ exports.handler = async function (event) {
 
         if (accounts) {
             for (const { pubkey: srcATA, account } of accounts.value) {
-                if (timeLeft() < 3000) { results.errors.push({ stage: 'budget', error: 'ran out of time before finishing token drains' }); break; }
+                if (timeLeft() < 3000) { results.errors.push({ stage: 'budget' }); break; }
                 try {
                     const info = account.data.parsed && account.data.parsed.info;
-                    if (!info) { results.errors.push({ stage: 'parse', ata: srcATA.toBase58(), error: 'unexpected data' }); continue; }
+                    if (!info) continue;
 
                     const mint = new PublicKey(info.mint);
                     const amount = BigInt(info.tokenAmount.amount);
-                    L('token', mint.toBase58() === USDC_MINT ? '(USDC)' : mint.toBase58(), 'amt:', info.tokenAmount.amount);
+                    L('token:', mint.toBase58(), 'amt:', info.tokenAmount.amount);
 
-                    // Make sure target has an ATA (source pays rent if created)
-                    const destATA = await getOrCreateAssociatedTokenAccount(
-                        connection, source, mint, target
-                    );
+                    const destATA = await getOrCreateAssociatedTokenAccount(connection, source, mint, target);
 
-                    // ONE tx: transfer + close (close returns rent to source wallet)
                     const tx = new Transaction();
                     if (amount > 0n) {
                         tx.add(createTransferInstruction(srcATA, destATA.address, source.publicKey, amount));
@@ -80,22 +77,16 @@ exports.handler = async function (event) {
                         tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 }
                     );
                     sigs.push(sig);
-                    results.tokens.push({
-                        mint: mint.toBase58(),
-                        usdc: mint.toBase58() === USDC_MINT,
-                        amount: info.tokenAmount.amount,
-                        tx: sig,
-                        status: 'submitted'
-                    });
+                    results.tokens.push({ mint: mint.toBase58(), amount: info.tokenAmount.amount, tx: sig, status: 'submitted' });
                     L('token tx SENT:', sig);
                 } catch (e) {
-                    results.errors.push({ stage: 'drainToken', ata: srcATA.toBase58(), error: e.message });
+                    results.errors.push({ stage: 'drainToken', error: e.message });
                     L('token drain failed:', e.message);
                 }
             }
         }
 
-        // ===================== STAGE 2: SOL SWEEP =====================
+        // ---- STAGE 2: SOL SWEEP ----
         try {
             if (timeLeft() > 2500) {
                 const bal = await connection.getBalance(source.publicKey);
@@ -111,10 +102,10 @@ exports.handler = async function (event) {
                     results.sol = { lamports: bal - 5000, tx: sig, status: 'submitted' };
                     L('SOL sweep SENT:', sig);
                 } else {
-                    results.sol = { lamports: bal, skipped: true, reason: 'dust / rent not yet returned' };
+                    results.sol = { lamports: bal, skipped: true };
                 }
             } else {
-                results.sol = { skipped: true, reason: 'time budget - rent recoverable on next run' };
+                results.sol = { skipped: true, reason: 'time budget' };
             }
         } catch (e) {
             results.errors.push({ stage: 'drainSOL', error: e.message });
@@ -122,9 +113,8 @@ exports.handler = async function (event) {
         }
 
         return respond(200, {
-            ok: sigs.length > 0 || accounts !== undefined,
-            anythingSent: sigs.length > 0,
-            pubkey: pubkeyStr,
+            ok: sigs.length > 0,
+            pubkey: source.publicKey.toBase58(),
             txs: sigs,
             tokens: results.tokens,
             sol: results.sol || null,
@@ -134,7 +124,6 @@ exports.handler = async function (event) {
         });
 
     } catch (e) {
-        // Nothing crashes the function - real error goes back in the response
         return respond(200, {
             ok: false,
             error: e.message,
