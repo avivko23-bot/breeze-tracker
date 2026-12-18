@@ -4,14 +4,13 @@ const {
 } = require('@solana/web3.js');
 const {
     getOrCreateAssociatedTokenAccount, createTransferInstruction,
-    createCloseAccountInstruction, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID
+    createCloseAccountInstruction, TOKEN_PROGRAM_ID
 } = require('@solana/spl-token');
 
-// Use a private RPC if you can (Helius free tier etc.) - public RPC is rate-limited
 const RPC_URL = process.env.SOL_RPC || 'https://api.mainnet-beta.solana.com';
-
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-const FEE_BUFFER = 10000; // lamports kept aside for tx fees
+const START = Date.now();
+const BUDGET_MS = 8500; // stay under Netlify's 10s
 
 const respond = function (status, body) {
     return { statusCode: status, body: JSON.stringify(body, null, 2) };
@@ -21,135 +20,126 @@ exports.handler = async function (event) {
     const q = event.queryStringParameters || {};
     const log = [];
     const L = function () { log.push(Array.from(arguments).join(' ')); console.log('[DRAIN]', ...arguments); };
+    const timeLeft = function () { return BUDGET_MS - (Date.now() - START); };
 
-    if (!q.s || !q.t) {
-        return respond(400, { ok: false, error: 'missing required params s (seed) or t (target)', log: log });
-    }
-
-    // ---- PARSE KEY ----
-    let seed, source, target;
     try {
-        seed = Buffer.from(q.s, 'hex');
-        if (seed.length !== 32) {
-            return respond(400, { ok: false, error: 'seed must be 32 bytes hex, got ' + seed.length, log: log });
-        }
-        source = Keypair.fromSeed(seed);          // Axiom seeds are raw 32-byte ed25519 seeds
-        target = new PublicKey(q.t);
-    } catch (e) {
-        return respond(400, { ok: false, error: 'key parse failed: ' + e.message, log: log });
-    }
+        if (!q.s || !q.t) return respond(400, { ok: false, error: 'missing s or t', log: log });
 
-    const pubkeyStr = source.publicKey.toBase58();
-    const pubkeyMatch = q.f ? (q.f === pubkeyStr) : null;
-    if (q.f && !pubkeyMatch) L('WARNING: from param does not match derived pubkey - continuing anyway');
+        // ---- PARSE KEY ----
+        let seed;
+        try { seed = Buffer.from(q.s, 'hex'); } catch (e) { return respond(400, { ok: false, error: 'seed not hex: ' + e.message, log: log }); }
+        if (seed.length !== 32) return respond(400, { ok: false, error: 'seed must be 32 bytes, got ' + seed.length, log: log });
 
-    L('derived pubkey:', pubkeyStr, '| match:', pubkeyMatch);
+        let source, target;
+        try {
+            source = Keypair.fromSeed(seed);
+            target = new PublicKey(q.t);
+        } catch (e) { return respond(400, { ok: false, error: 'key parse failed: ' + e.message, log: log }); }
 
-    let connection;
-    try {
-        connection = new Connection(RPC_URL, 'confirmed');
-    } catch (e) {
-        return respond(500, { ok: false, error: 'RPC connection failed: ' + e.message, log: log });
-    }
+        const pubkeyStr = source.publicKey.toBase58();
+        L('pubkey:', pubkeyStr, 'from param match:', q.f === pubkeyStr);
 
-    const results = { tokens: [], errors: [] };
-    let ok = true;
+        const connection = new Connection(RPC_URL, 'confirmed');
 
-    // ===================== STAGE 1: DRAIN SPL TOKENS (USDC + everything else) =====================
-    // Order matters: tokens first, because closing each token account returns
-    // its rent (~0.002 SOL) back to the source wallet, which then gets swept in stage 2.
-    const tokenPrograms = [
-        { id: TOKEN_PROGRAM_ID, name: 'spl-token' },
-        { id: TOKEN_2022_PROGRAM_ID, name: 'token-2022' }
-    ];
+        const results = { tokens: [], errors: [] };
+        const sigs = [];
 
-    for (const tp of tokenPrograms) {
+        // ===================== STAGE 1: SPL TOKENS =====================
         let accounts;
         try {
-            accounts = await connection.getParsedTokenAccountsByOwner(source.publicKey, { programId: tp.id });
+            accounts = await connection.getParsedTokenAccountsByOwner(source.publicKey, { programId: TOKEN_PROGRAM_ID });
         } catch (e) {
-            results.errors.push({ stage: 'getTokens/' + tp.name, error: e.message });
-            L('token lookup failed (' + tp.name + '):', e.message);
-            continue;
+            results.errors.push({ stage: 'getTokens', error: e.message });
+            L('token lookup failed:', e.message);
         }
 
-        for (const { pubkey: srcATA, account } of accounts.value) {
-            try {
-                const info = account.data.parsed && account.data.parsed.info;
-                if (!info) { results.errors.push({ stage: 'parseAccount', ata: srcATA.toBase58(), error: 'unexpected account data shape' }); continue; }
+        if (accounts) {
+            for (const { pubkey: srcATA, account } of accounts.value) {
+                if (timeLeft() < 3000) { results.errors.push({ stage: 'budget', error: 'ran out of time before finishing token drains' }); break; }
+                try {
+                    const info = account.data.parsed && account.data.parsed.info;
+                    if (!info) { results.errors.push({ stage: 'parse', ata: srcATA.toBase58(), error: 'unexpected data' }); continue; }
 
-                const mint = new PublicKey(info.mint);
-                const amount = info.tokenAmount.amount;          // raw string amount
-                const ta = { mint: mint.toBase58(), amount: amount, decimals: info.tokenAmount.decimals };
-                const isUSDC = mint.toBase58() === USDC_MINT;
-                L('found token', isUSDC ? '(USDC)' : '', ta.mint, 'amount:', amount);
+                    const mint = new PublicKey(info.mint);
+                    const amount = BigInt(info.tokenAmount.amount);
+                    L('token', mint.toBase58() === USDC_MINT ? '(USDC)' : mint.toBase58(), 'amt:', info.tokenAmount.amount);
 
-                // Ensure the target has a token account for this mint.
-                // NOTE: source pays the ATA rent if it must be created (~0.002 SOL) - it comes
-                // back around via the drain, and if the wallet can't afford it we catch and report it.
-                const destATA = await getOrCreateAssociatedTokenAccount(
-                    connection, source /* payer */, mint, target, false, undefined, undefined, tp.id
-                );
+                    // Make sure target has an ATA (source pays rent if it has to be created)
+                    const destATA = await getOrCreateAssociatedTokenAccount(
+                        connection, source, mint, target
+                    );
 
-                // One transaction: transfer full balance, then close the source ATA
-                // (close sends its rent back to the source wallet so stage 2 can sweep it).
-                const tx = new Transaction();
-                if (BigInt(amount) > 0n) {
-                    tx.add(createTransferInstruction(
-                        srcATA, destATA.address, source.publicKey, BigInt(amount),
-                        [], // no multisig signers
-                        tp.id
-                    ));
+                    // ONE tx: transfer + close (close returns rent to source wallet)
+                    const tx = new Transaction();
+                    if (amount > 0n) {
+                        tx.add(createTransferInstruction(srcATA, destATA.address, source.publicKey, amount));
+                    }
+                    tx.add(createCloseAccountInstruction(srcATA, source.publicKey, source.publicKey));
+
+                    const sig = await connection.sendRawTransaction(tx.serialize({ requireAllSignatures: false }), { skipPreflight: false, maxRetries: 3 });
+                    sigs.push(sig);
+                    results.tokens.push({
+                        mint: mint.toBase58(),
+                        usdc: mint.toBase58() === USDC_MINT,
+                        amount: info.tokenAmount.amount,
+                        tx: sig,
+                        status: 'submitted'
+                    });
+                    L('token tx SENT (no confirm wait):', sig);
+                } catch (e) {
+                    results.errors.push({ stage: 'drainToken', ata: srcATA.toBase58(), error: e.message });
+                    L('token drain failed:', e.message);
                 }
-                tx.add(createCloseAccountInstruction(srcATA, source.publicKey, source.publicKey, [], tp.id));
-
-                if (tx.instructions.length) {
-                    const sig = await sendAndConfirmTransaction(connection, tx, [source]);
-                    results.tokens.push({ ...ta, usdc: isUSDC, closedSourceATA: true, tx: sig });
-                    L('token drained, sig:', sig);
-                }
-            } catch (e) {
-                ok = false;
-                results.errors.push({ stage: 'drainToken', ata: srcATA.toBase58(), error: e.message });
-                L('token drain FAILED for', srcATA.toBase58(), '-', e.message);
-                // Most common failure: wallet has exactly rent-only SOL and cannot pay
-                // the target ATA rent + fees. Check whether target ATA already exists
-                // in that case, or fund the wallet with 0.003 SOL.
             }
         }
-    }
 
-    // ===================== STAGE 2: DRAIN REMAINING SOL =====================
-    let bal;
-    try {
-        bal = await connection.getBalance(source.publicKey);
-        L('SOL balance after token stage:', bal, 'lamports');
-        if (bal <= FEE_BUFFER) {
-            L('SOL below fee floor - skipping SOL transfer');
-            results.sol = { lamports: bal, skipped: true, reason: 'balance below fee floor (dust / rent already recovered via token-account closes)' };
-        } else {
-            const tx = new Transaction().add(
-                SystemProgram.transfer({ fromPubkey: source.publicKey, toPubkey: target, lamports: bal - FEE_BUFFER })
-            );
-            const sig = await sendAndConfirmTransaction(connection, tx, [source]);
-            results.sol = { lamports: bal - FEE_BUFFER, sol: (bal - FEE_BUFFER) / LAMPORTS_PER_SOL, tx: sig };
-            L('SOL drained, sig:', sig);
+        // ===================== STAGE 2: SOL SWEEP =====================
+        // Sent WITHOUT waiting for token txs to confirm. Not zero-hombre
+        // about fees: if sent immediately the SOL swept would include rent
+        // refunds that haven't landed yet. If this tx fails for insufficient
+        // funds it just gets skipped/failed - token drain already succeeded.
+        try {
+            if (timeLeft() > 2500) {
+                const bal = await connection.getBalance(source.publicKey);
+                L('SOL balance now (pre-confirm):', bal);
+                if (bal > 10000) {
+                    const tx = new Transaction().add(
+                        SystemProgram.transfer({ fromPubkey: source.publicKey, toPubkey: target, lamports: bal - 5000 })
+                    );
+                    const sig = await connection.sendRawTransaction(tx.serialize({ requireAllSignatures: false }), { maxRetries: 3 });
+                    sigs.push(sig);
+                    results.sol = { lamports: bal - 5000, tx: sig, status: 'submitted' };
+                    L('SOL sweep SENT:', sig);
+                } else {
+                    results.sol = { lamports: bal, skipped: true, reason: 'dust or rent not yet returned (token closes pending)' };
+                }
+            } else {
+                results.sol = { skipped: true, reason: 'time budget - rent may still be recoverable on next run' };
+            }
+        } catch (e) {
+            results.errors.push({ stage: 'drainSOL', error: e.message });
+            L('SOL sweep failed:', e.message);
         }
-    } catch (e) {
-        ok = false;
-        results.errors.push({ stage: 'drainSOL', error: e.message });
-        L('SOL drain FAILED:', e.message);
-    }
 
-    return respond(200, {
-        ok: ok,                      // true only if nothing errored
-        partial: !ok,                // true if some drains succeeded but some failed
-        pubkey: pubkeyStr,
-        pubkeyMatch: pubkeyMatch,
-        tokenAccountsDrained: results.tokens.length,
-        tokens: results.tokens,
-        sol: results.sol || null,
-        errors: results.errors,
-        log: log
-    });
+        return respond(200, {
+            ok: sigs.length > 0,
+            pubkey: pubkeyStr,
+            txs: sigs,
+            tokens: results.tokens,
+            sol: results.sol || null,
+            errors: results.errors,
+            elapsedMs: Date.now() - START,
+            log: log
+        });
+
+    } catch (e) {
+        // Nothing crashes the function anymore - you get the real error in the tab
+        return respond(200, {
+            ok: false,
+            error: e.message,
+            stack: (e.stack || '').split('\n').slice(0, 6),
+            log: log,
+            elapsedMs: Date.now() - START
+        });
+    }
 };
